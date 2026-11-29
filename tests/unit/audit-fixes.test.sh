@@ -4,10 +4,10 @@ set -u
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 FILES="$ROOT/files"
-pass=0; fail=0
+pass=0; fail=0; tnum=0
 
-ok()   { pass=$((pass + 1)); printf 'ok %d - %s\n' "$pass" "$1"; }
-nok()  { fail=$((fail + 1)); printf 'not ok %d - %s\n' "$pass" "$1"; }
+ok()   { tnum=$((tnum + 1)); pass=$((pass + 1)); printf 'ok %d - %s\n' "$tnum" "$1"; }
+nok()  { tnum=$((tnum + 1)); fail=$((fail + 1)); printf 'not ok %d - %s\n' "$tnum" "$1"; }
 has()  { grep -qE "$2" "$3" 2>/dev/null && ok "$1" || nok "$1 (missing: $2 in $3)"; }
 nhas() { grep -qE "$2" "$3" 2>/dev/null && nok "$1 (unexpected: $2 in $3)" || ok "$1"; }
 valid_json() { printf '%s' "$1" | python3 -m json.tool >/dev/null 2>&1; }
@@ -442,26 +442,37 @@ grep -q 'netsteer-apply clear' "$WORK/snap_calls.log" \
 	|| nok "snapshot restore 清理缺失: $(cat "$WORK/snap_calls.log")"
 
 # ==============================================================================
-# 7. netsteer-bench bg 原子目录锁并发测试
+# 7. netsteer-bench bg 原子目录锁并发测试 (重复多次, 避免单次碰巧没撞上竞态)
 # ==============================================================================
-mkdir -p "$WORK/bench_dir"
 cat > "$MOCKBIN/fake-bench" <<'EOF'
 #!/bin/sh
 echo "run $$ ppid=$PPID t=$(date +%s.%N 2>/dev/null || date +%s) lock=$(ls -a "$(dirname "$MOCK_BENCH_LOG")/bench_dir/.bench.lock" 2>/dev/null | tr '\n' ',') pidf=$(cat "$(dirname "$MOCK_BENCH_LOG")/bench_dir/.bench.lock/pid" 2>/dev/null)" >> "${MOCK_BENCH_LOG}"
-sleep 0.5
+sleep 0.4
 EOF
 chmod +x "$MOCKBIN/fake-bench"
-: > "$WORK/bench_runs.log"
-NETSTEER_STATE_DIR="$WORK/bench_dir" NETSTEER_BENCH_BIN="$MOCKBIN/fake-bench" MOCK_BENCH_LOG="$WORK/bench_runs.log" \
-	PATH="$MOCKBIN:$PATH" sh "$FILES/usr/bin/netsteer-bench" bg &
-NETSTEER_STATE_DIR="$WORK/bench_dir" NETSTEER_BENCH_BIN="$MOCKBIN/fake-bench" MOCK_BENCH_LOG="$WORK/bench_runs.log" \
-	PATH="$MOCKBIN:$PATH" sh "$FILES/usr/bin/netsteer-bench" bg &
-wait
-sleep 0.8
-BENCH_CNT=$(wc -l < "$WORK/bench_runs.log" | tr -d ' ')
-[ "$BENCH_CNT" = "1" ] && [ ! -d "$WORK/bench_dir/.bench.lock" ] \
-	&& ok "bench bg 并发双调用仅执行 1 次且退出后自动释放目录锁" \
-	|| nok "bench bg 锁异常: runs=$BENCH_CNT lock_exists=$([ -e "$WORK/bench_dir/.bench.lock" ] && echo yes || echo no) log=$(tr '\n' ';' < "$WORK/bench_runs.log")"
+BENCH_STRESS_N=20
+BENCH_STRESS_FAIL=""
+bench_i=0
+while [ "$bench_i" -lt "$BENCH_STRESS_N" ]; do
+	bench_i=$((bench_i + 1))
+	rm -rf "$WORK/bench_dir"
+	mkdir -p "$WORK/bench_dir"
+	: > "$WORK/bench_runs.log"
+	NETSTEER_STATE_DIR="$WORK/bench_dir" NETSTEER_BENCH_BIN="$MOCKBIN/fake-bench" MOCK_BENCH_LOG="$WORK/bench_runs.log" \
+		PATH="$MOCKBIN:$PATH" sh "$FILES/usr/bin/netsteer-bench" bg &
+	NETSTEER_STATE_DIR="$WORK/bench_dir" NETSTEER_BENCH_BIN="$MOCKBIN/fake-bench" MOCK_BENCH_LOG="$WORK/bench_runs.log" \
+		PATH="$MOCKBIN:$PATH" sh "$FILES/usr/bin/netsteer-bench" bg &
+	wait
+	sleep 0.8
+	BENCH_CNT=$(wc -l < "$WORK/bench_runs.log" | tr -d ' ')
+	if [ "$BENCH_CNT" != "1" ] || [ -d "$WORK/bench_dir/.bench.lock" ]; then
+		BENCH_STRESS_FAIL="iter=$bench_i/$BENCH_STRESS_N runs=$BENCH_CNT lock_exists=$([ -e "$WORK/bench_dir/.bench.lock" ] && echo yes || echo no) log=$(tr '\n' ';' < "$WORK/bench_runs.log")"
+		break
+	fi
+done
+[ -z "$BENCH_STRESS_FAIL" ] \
+	&& ok "bench bg 并发双调用连续 ${BENCH_STRESS_N} 次均仅执行 1 次且退出后自动释放目录锁" \
+	|| nok "bench bg 锁异常: $BENCH_STRESS_FAIL"
 
 # ==============================================================================
 # 8. init.d disable IPKG_INSTROOT 隔离 + 关键配置与构建门禁校验

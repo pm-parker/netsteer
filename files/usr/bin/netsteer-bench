@@ -14,12 +14,20 @@ trap 'rm -f "$F1" "$F2"' EXIT
 MODE="$(uci -q get netsteer.scenario.mode 2>/dev/null || echo off)"
 
 # bg: 脱离会话后台测量 (供 netsteer-mode 调用, 不占 rpcd 管道; 纯 POSIX 原子 mkdir 锁, 绝不强删刚建新锁)
+# 父进程在退出前一直持有活着的 pid; 真正测量前必须在锁目录内 ln 独占声明。
+# 否则父进程先退出、pid 由后台 shell 事后写入时, 第二个 shell 仍会把测量跑起来。
 if [ "${1:-}" = "bg" ]; then
 	if ! mkdir "$LOCK" 2>/dev/null; then
-		old_pid=$(cat "$LOCK/pid" 2>/dev/null)
+		old_pid=$(cat "$LOCK/pid" 2>/dev/null || true)
 		case "$old_pid" in ''|*[!0-9]*) old_pid='' ;; esac
 		if [ -n "$old_pid" ]; then
 			if kill -0 "$old_pid" 2>/dev/null; then
+				exit 0
+			fi
+			# 回收前再读一次: pid 已变或持有者又活着, 说明不是刚才看到的死锁
+			now_pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+			case "$now_pid" in ''|*[!0-9]*) now_pid='' ;; esac
+			if [ -n "$now_pid" ] && { [ "$now_pid" != "$old_pid" ] || kill -0 "$now_pid" 2>/dev/null; }; then
 				exit 0
 			fi
 			# 持有进程已死, 原子移走死锁后重新抢锁 (防误删并发新建锁)
@@ -27,9 +35,14 @@ if [ "${1:-}" = "bg" ]; then
 			mkdir "$LOCK" 2>/dev/null || exit 0
 		else
 			# pid 尚未写入: 可能是并发新锁刚建好, 仅当 ts 超过 120s 才视为崩溃残留回收
-			old_ts=$(cat "$LOCK/ts" 2>/dev/null)
+			old_ts=$(cat "$LOCK/ts" 2>/dev/null || true)
 			now_ts=$(date +%s 2>/dev/null || echo 0)
 			if [ -n "$old_ts" ] && [ "$(( now_ts - old_ts ))" -ge 120 ] 2>/dev/null; then
+				now_pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+				case "$now_pid" in ''|*[!0-9]*) now_pid='' ;; esac
+				if [ -n "$now_pid" ] && kill -0 "$now_pid" 2>/dev/null; then
+					exit 0
+				fi
 				mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null && rm -rf "$LOCK.stale.$$" 2>/dev/null
 				mkdir "$LOCK" 2>/dev/null || exit 0
 			else
@@ -37,8 +50,32 @@ if [ "${1:-}" = "bg" ]; then
 			fi
 		fi
 	fi
+	# 先同步写下仍在运行的父 pid, 再让子进程把 pid 换成自己。空窗里并发调用只能看到活进程。
+	printf '%s\n' "$$" > "$LOCK/pid" 2>/dev/null || { rm -rf "$LOCK"; exit 0; }
 	date +%s > "$LOCK/ts" 2>/dev/null || true
-	setsid sh -c 'echo $$ > "$1/pid"; trap "rm -rf \"$1\"" EXIT INT TERM; "${NETSTEER_BENCH_BIN:-/usr/bin/netsteer-bench}" 8 >/dev/null 2>&1' _ "$LOCK" </dev/null >/dev/null 2>&1 &
+	[ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ] || exit 0
+	ready="$DIR/.bench.ready.$$"
+	rm -f "$ready"
+	mkfifo "$ready" 2>/dev/null || { rm -rf "$LOCK"; exit 0; }
+	BENCH_BIN="${NETSTEER_BENCH_BIN:-/usr/bin/netsteer-bench}"
+	# $1=锁目录 $2=父 pid $3=就绪 fifo $4=测量程序
+	# ln 创建 claimed 是同目录独占声明: 两个 shell 同时进到这里也只有一个能测量。
+	setsid sh -c '[ "$(cat "$1/pid" 2>/dev/null || true)" = "$2" ] || exit 0; ln "$1/pid" "$1/claimed" 2>/dev/null || exit 0; printf "%s\n" "$$" > "$1/pid.new" || exit 0; mv -f "$1/pid.new" "$1/pid" || exit 0; [ "$(cat "$1/pid" 2>/dev/null || true)" = "$$" ] || exit 0; trap "rm -rf \"$1\"" EXIT INT TERM; printf "%s\n" "$$" > "$3" || exit 0; "$4" 8 >/dev/null 2>&1' _ "$LOCK" "$$" "$ready" "$BENCH_BIN" </dev/null >/dev/null 2>&1 &
+	# 父进程必须活到子进程公布自己的 pid, 否则并发者会把已退出的父 pid 当成死锁再启动一次。
+	# 整数 sleep 仅作失败兜底; 成功路径在 fifo 上立刻返回。TERM 时杀掉 watchdog 里的 sleep。
+	sh -c 'sleep 2 & sp=$!; trap "kill $sp 2>/dev/null; exit 0" TERM; wait $sp; printf "%s\n" timeout > "$1"' _ "$ready" >/dev/null 2>&1 &
+	_wd=$!
+	_child=$(cat "$ready" 2>/dev/null || true)
+	kill "$_wd" 2>/dev/null || true
+	wait "$_wd" 2>/dev/null || true
+	rm -f "$ready" 2>/dev/null || true
+	case "$_child" in
+		''|*[!0-9]*)
+			if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
+				rm -rf "$LOCK" 2>/dev/null || true
+			fi
+			;;
+	esac
 	exit 0
 fi
 

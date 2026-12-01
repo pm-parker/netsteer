@@ -1,80 +1,177 @@
 name: dataset-update
 
-# 数据集周采集 — 与插件版本完全解耦:
-#   只改 data/*.txt + manifest (版本=日期+内容hash, 独立版本线), 不 bump NS_VERSION, 不打 tag
-# 链路: cache-domains 上游 + Valve SDR API → collect-datasets.py → gen-manifest.py
-#   → 有 diff 时开 PR (人工过目) → 合并即发布 (jsdelivr CDN 自动刷新 → 路由器每日 auto check 拉取)
+# 识别库周更新（方案 A），与插件版本完全解耦:
+#   schedule + workflow_dispatch，默认 GITHUB_TOKEN，不配 PAT / GitHub App。
+#   checkout main → collect-datasets.py → gen-manifest.py
+#   → 无识别库 diff 则成功退出（不在开 PR 前 purge 旧 @main）
+#   → 本工作流内跑完全部门禁 → 全通过才开/更新审计 PR 并立即合并进 main
+#   → 不升 NS_VERSION、不打 tag
+#   → 合并成功后才 purge jsdelivr，并校验 raw 与 cdn 的 sha256/bytes
+#   门禁失败: 不合并、不推送 main，保留分支、未合并 PR 与报告 artifact，并在固定跟踪 Issue 下评论。
+#   CDN 失败: 不回滚已合入的 main，评论告警；workflow_dispatch mode=cdn-only 可只重跑 purge + 校验。
 on:
   schedule:
     - cron: '0 19 * * 1'   # 每周一 19:00 UTC = 北京周二 03:00
-  workflow_dispatch: {}     # 支持手动触发
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'full = 采集+门禁+合并+CDN；cdn-only = 仅重跑 CDN purge 与校验'
+        type: choice
+        default: full
+        options:
+          - full
+          - cdn-only
 
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 concurrency:
   group: dataset-update
   cancel-in-progress: false
 
 jobs:
-  collect:
+  cdn-only:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'cdn-only'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
+      - name: Purge and verify CDN
+        id: cdn
+        run: python3 scripts/dataset_cdn.py --repo "${{ github.repository }}" --ref main --root . --fetch --report dataset-gate-report/cdn.json
+
+      - name: Alert CDN failure without rollback
+        if: steps.cdn.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/dataset_followup.py comment --kind cdn --root . --report dataset-gate-report/cdn.json --run-url "$RUN_URL" --pr-url "" --artifact-url "$RUN_URL"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dataset-gate-report
+          path: dataset-gate-report/
+
+      - name: Mark CDN retry failed
+        if: steps.cdn.outcome == 'failure'
+        run: echo "CDN purge/校验失败，已合入的 main 不回滚" && exit 1
+
+  update:
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'cdn-only'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
       - name: Collect upstream datasets
         run: python3 scripts/collect-datasets.py
 
-      - name: Regenerate manifest (dataset version line, independent of plugin version)
+      - name: Regenerate manifest
         run: python3 scripts/gen-manifest.py
 
-      - name: Detect changes
+      - name: Detect dataset diff
         id: diff
         run: |
-          git config user.name "netsteer-dataset-bot"
-          git config user.email "actions@users.noreply.github.com"
-          if git diff --quiet -- data/; then
+          if git diff --quiet -- data files/usr/share/netsteer; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "识别库无 diff，成功退出（不 purge、不开 PR）"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            VER=$(head -1 data/manifest.tsv | sed -n 's/.* v=\([^ ]*\) .*/\1/p')
+            VER=$(sed -n 's/^# netsteer-data-manifest v=\([^ ]*\) .*/\1/p' data/manifest.tsv | head -1)
             echo "version=$VER" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Purge jsdelivr CDN cache (消除 @main 12h 缓存窗 — purge 传播 ~30s)
-        if: always()
-        run: |
-          for f in manifest.tsv gamedomains.txt gameips.txt gameports.txt downloadports.txt streamdomains.txt confdomains.txt downloadtrackers.txt; do
-            curl -sm 15 "https://purge.jsdelivr.net/gh/pm-parker/netsteer@main/data/$f" > /dev/null || true
-          done
-          sleep 30
-          echo "CDN 现版本: $(curl -sm 15 https://cdn.jsdelivr.net/gh/pm-parker/netsteer@main/data/manifest.tsv | head -1)"
-
-      - name: Create pull request
+      - name: Prepare gate report directory
         if: steps.diff.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v6
+        run: mkdir -p dataset-gate-report
+
+      - name: Dataset content gates
+        id: gate
+        if: steps.diff.outputs.changed == 'true'
+        continue-on-error: true
+        run: python3 scripts/dataset_gate.py run --root . --base HEAD --report dataset-gate-report
+
+      - name: Unit tests and syntax
+        id: external
+        if: steps.diff.outputs.changed == 'true'
+        continue-on-error: true
+        run: python3 scripts/dataset_gate.py external --root . --report dataset-gate-report
+
+      - name: Secret scan (gitleaks)
+        id: gitleaks
+        if: steps.diff.outputs.changed == 'true'
+        continue-on-error: true
+        run: python3 scripts/dataset_gate.py gitleaks --root . --report dataset-gate-report
+
+      - name: Write gate summary
+        if: steps.diff.outputs.changed == 'true'
+        run: python3 scripts/dataset_gate.py summary --report dataset-gate-report --gate-outcome "${{ steps.gate.outcome }}" --external-outcome "${{ steps.external.outcome }}" --gitleaks-outcome "${{ steps.gitleaks.outcome }}"
+
+      - name: Publish audit branch and pull request
+        id: pr
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GATE_OK: ${{ steps.gate.outcome == 'success' && steps.external.outcome == 'success' && steps.gitleaks.outcome == 'success' }}
+          VERSION: ${{ steps.diff.outputs.version }}
+        run: python3 scripts/dataset_followup.py publish --root . --version "$VERSION" --gate-ok "$GATE_OK" --report dataset-gate-report
+
+      - name: Merge pull request
+        id: merge
+        if: steps.diff.outputs.changed == 'true' && steps.gate.outcome == 'success' && steps.external.outcome == 'success' && steps.gitleaks.outcome == 'success' && steps.pr.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/dataset_followup.py merge --root . --pr "${{ steps.pr.outputs.number }}"
+
+      - name: Alert gate or merge failure
+        if: steps.diff.outputs.changed == 'true' && steps.merge.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: python3 scripts/dataset_followup.py comment --kind gate --root . --report dataset-gate-report/summary.json --run-url "$RUN_URL" --pr-url "$PR_URL" --artifact-url "$RUN_URL"
+
+      - name: Purge and verify CDN
+        id: cdn
+        if: steps.merge.outcome == 'success'
+        run: python3 scripts/dataset_cdn.py --repo "${{ github.repository }}" --ref main --root . --fetch --expect-commit "${{ steps.pr.outputs.commit }}" --report dataset-gate-report/cdn.json
+
+      - name: Alert CDN failure without rollback
+        if: steps.cdn.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: python3 scripts/dataset_followup.py comment --kind cdn --root . --report dataset-gate-report/cdn.json --run-url "$RUN_URL" --pr-url "$PR_URL" --artifact-url "$RUN_URL"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.diff.outputs.changed == 'true'
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          branch: dataset/auto-update
-          delete-branch: true
-          title: 'data: 上游数据集自动更新 ${{ steps.diff.outputs.version }}'
-          body: |
-            本 PR 由每周定时采集自动生成 (dataset-update workflow), 与插件版本号无关。
+          name: dataset-gate-report
+          path: dataset-gate-report/
 
-            - 采集源: uklans/cache-domains (MIT) + Valve 官方 SDR API
-            - 自动段: gamedomains 上游域名 (通配行已转裸后缀) + gameips SDR 中继 /24
-            - 保留段: 手工补充域名 + AS 共识大段 + gameports/downloadports/streamdomains (不自动采集)
-            - manifest 版本: ${{ steps.diff.outputs.version }} (日期+内容 hash, 独立版本线)
-
-            合并后刷新: 本 workflow 每次运行结束都会 purge jsdelivr CDN; 纯自动 PR 合并后等下次周跑(或手动 dispatch)完成缓存刷新, 路由器 auto check 自动拉取 (防降级保护兜底)。
-            请人工过目 diff (重点: 类别映射、异常大增删)。
-          commit-message: |
-            data: 上游数据集自动更新 ${{ steps.diff.outputs.version }}
-
-            由 dataset-update workflow 生成 — cache-domains + Valve SDR 周采集。
-            数据集独立版本线, 不 bump 插件版本号。
+      - name: Mark workflow failed
+        if: (steps.diff.outputs.changed == 'true' && steps.merge.outcome != 'success') || steps.cdn.outcome == 'failure'
+        run: echo "门禁、合并或 CDN 失败。未直接推送 main；CDN 失败不回滚已合入数据。" && exit 1

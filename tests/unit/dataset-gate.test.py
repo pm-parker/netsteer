@@ -425,10 +425,15 @@ class GateTests(unittest.TestCase):
         self.assertNotIn("HEAD:main", argv)
         with self.assertRaises(ValueError):
             dataset_followup.push_argv("main", True)
-        merge = dataset_followup.merge_argv("12")
+        head = "99989c2eb13edf57b153ed28b334eac610e3c911"
+        merge = dataset_followup.merge_argv("12", head)
         self.assertIn("--merge", merge)
         self.assertIn("--delete-branch", merge)
+        self.assertIn("--match-head-commit", merge)
+        self.assertIn(head, merge)
         self.assertNotIn("main", [part for part in merge if part.startswith("HEAD")])
+        with self.assertRaises(ValueError):
+            dataset_followup.merge_argv("12", "main")
 
         body = dataset_followup.render_pr_body("2026.12.01-abcdef", gate_ok=True)
         self.assertIn("anti-AD", body)
@@ -671,14 +676,19 @@ class GateTests(unittest.TestCase):
         main_before = subprocess.check_output(["git", "rev-parse", "main"], cwd=repo, text=True).strip()
         with open(os.path.join(repo, "data", "confdomains.txt"), "a", encoding="utf-8") as fh:
             fh.write("# weekly touch\n")
+        with open(os.path.join(repo, ".env"), "w", encoding="utf-8") as fh:
+            fh.write("AWS_SECRET=supersecret-do-not-publish\n")
         bin_dir = tempfile.mkdtemp(prefix="nsgate-bin-")
         self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
         log_path = os.path.join(bin_dir, "gh.log")
         _write_fake_gh(bin_dir, log_path)
         old_path = os.environ.get("PATH", "")
         old_out = os.environ.get("GITHUB_OUTPUT")
+        old_token = os.environ.get("GH_TOKEN")
+        token = "ns-test-token-should-not-persist"
         os.environ["PATH"] = bin_dir + os.pathsep + old_path
         os.environ["GITHUB_OUTPUT"] = os.path.join(bin_dir, "output.txt")
+        os.environ["GH_TOKEN"] = token
         try:
             result = dataset_followup.publish(
                 root=repo, version="2026.12.01-abcdef", gate_ok=False, report_dir=report,
@@ -689,6 +699,10 @@ class GateTests(unittest.TestCase):
                 os.environ.pop("GITHUB_OUTPUT", None)
             else:
                 os.environ["GITHUB_OUTPUT"] = old_out
+            if old_token is None:
+                os.environ.pop("GH_TOKEN", None)
+            else:
+                os.environ["GH_TOKEN"] = old_token
         self.assertEqual(result["branch"], "dataset/auto-update")
         self.assertFalse(result["push_main"])
         self.assertFalse(result["rollback"])
@@ -706,6 +720,36 @@ class GateTests(unittest.TestCase):
         self.assertIn("pr create", log)
         self.assertNotIn("pr merge", log)
         self.assertIn("anti-AD", log)
+        self.assertIn("README", log)
+        self.assertNotIn(token, log)
+        committed = subprocess.check_output(
+            ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+            cwd=repo, text=True,
+        )
+        self.assertIn("data/confdomains.txt", committed)
+        self.assertNotIn("README", committed.splitlines())
+        self.assertNotIn(".env", committed.splitlines())
+        with open(os.path.join(repo, ".git", "config"), encoding="utf-8") as fh:
+            config = fh.read()
+        self.assertNotIn(token, config)
+        self.assertNotIn("extraheader", config)
+
+
+def _step_block(job: str, name: str) -> str:
+    lines = job.splitlines(True)
+    start = None
+    for index, line in enumerate(lines):
+        if line.startswith("      - name: ") and name in line:
+            start = index
+            break
+    if start is None:
+        raise AssertionError(f"找不到步骤 {name}")
+    block = [lines[start]]
+    for line in lines[start + 1:]:
+        if line.startswith("      - "):
+            break
+        block.append(line)
+    return "".join(block)
 
 
 def _shell_validate(path: str) -> int:
@@ -801,6 +845,81 @@ class WorkflowContractTests(unittest.TestCase):
             " ".join(cmd) for _name, cmd in dataset_gate.external_steps()
         ))
         self.assertNotIn("build-apk.sh", update_job)
+        self._assert_failure_alerts_survive_hard_failures(text, cdn_job, update_job)
+        self._assert_credentials_are_step_scoped(text, cdn_job, update_job)
+
+    def _assert_failure_alerts_survive_hard_failures(self, text, cdn_job, update_job):
+        """Merge / CDN 步骤本身失败后，不含状态函数的 if 会被当成 success() && ... 而跳过。"""
+        def steps(job):
+            found = []
+            current = None
+            for line in job.splitlines():
+                name_m = re.match(r"      - name: (.*)", line)
+                uses_m = re.match(r"      - uses: (\S+)", line)
+                if name_m or uses_m:
+                    current = {
+                        "name": (name_m.group(1) if name_m else uses_m.group(1)).strip(),
+                        "if": "",
+                    }
+                    found.append(current)
+                    continue
+                if current is not None and not current["if"]:
+                    if_m = re.match(r"        if: (.*)", line)
+                    if if_m:
+                        current["if"] = if_m.group(1).strip()
+            return found
+
+        def one(job, name):
+            matched = [step for step in steps(job) if step["name"] == name]
+            self.assertEqual(len(matched), 1, name)
+            return matched[0]["if"]
+
+        def has_status(expr, label):
+            self.assertTrue(
+                "always()" in expr or re.search(r"\bfailure\(\)", expr),
+                f"{label} 的 if 未包含 always() 或 failure(): {expr}",
+            )
+
+        # 门禁失败时 merge 被跳过；merge 命令自身失败时 job 已失败。两条都走同一步告警。
+        gate_or_merge = one(update_job, "Alert gate or merge failure")
+        has_status(gate_or_merge, "门禁失败或 merge 失败告警")
+        self.assertIn("steps.merge.outcome != 'success'", gate_or_merge)
+        self.assertIn("steps.diff.outputs.changed == 'true'", gate_or_merge)
+
+        update_cdn = one(update_job, "Alert CDN failure without rollback")
+        has_status(update_cdn, "合并后 CDN 失败告警")
+        self.assertIn("steps.cdn.outcome == 'failure'", update_cdn)
+
+        cdn_only = one(cdn_job, "Alert CDN failure without rollback")
+        has_status(cdn_only, "cdn-only CDN 失败告警")
+        self.assertIn("steps.cdn.outcome == 'failure'", cdn_only)
+
+        has_status(one(update_job, "Mark workflow failed"), "update 作业兜底失败")
+        has_status(one(cdn_job, "Mark CDN retry failed"), "cdn-only 作业兜底失败")
+        for job, label in ((update_job, "update"), (cdn_job, "cdn-only")):
+            uploads = [step for step in steps(job) if "upload-artifact@" in step["name"]]
+            self.assertEqual(len(uploads), 1, label)
+            has_status(uploads[0]["if"], f"{label} artifact 上传")
+
+    def _assert_credentials_are_step_scoped(self, text, cdn_job, update_job):
+        secret = open(os.path.join(ROOT, ".github/workflows/secret-scan.yml"), encoding="utf-8").read()
+        sha = re.search(r"actions/checkout@([0-9a-f]{40})", secret)
+        self.assertIsNotNone(sha)
+        self.assertEqual(text.count(f"actions/checkout@{sha.group(1)}"), 2)
+        self.assertNotRegex(text, r"uses: \S+@v\d")
+        self.assertEqual(text.count("persist-credentials: false"), 2)
+        self.assertNotIn("persist-credentials: true", text)
+        for name in ("Collect upstream datasets", "Unit tests and syntax", "Purge and verify CDN"):
+            self.assertNotIn("GH_TOKEN", _step_block(update_job, name), name)
+        self.assertNotIn("GH_TOKEN", _step_block(cdn_job, "Purge and verify CDN"))
+        merge_step = _step_block(update_job, "Merge pull request")
+        self.assertIn("GH_TOKEN", _step_block(update_job, "Publish audit branch and pull request"))
+        self.assertIn("GH_TOKEN", merge_step)
+        self.assertIn("--head", merge_step)
+        self.assertIn("steps.pr.outputs.commit", merge_step)
+        self.assertIn("GH_TOKEN", _step_block(update_job, "Alert gate or merge failure"))
+        self.assertIn("GH_TOKEN", _step_block(update_job, "Alert CDN failure without rollback"))
+        self.assertIn("GH_TOKEN", _step_block(cdn_job, "Alert CDN failure without rollback"))
 
 
 if __name__ == "__main__":

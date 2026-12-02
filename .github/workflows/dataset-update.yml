@@ -9,6 +9,8 @@ name: dataset-update
 #   → 合并成功后才 purge jsdelivr，并校验 raw 与 cdn 的 sha256/bytes
 #   门禁失败: 不合并、不推送 main，保留分支、未合并 PR 与报告 artifact，并在固定跟踪 Issue 下评论。
 #   CDN 失败: 不回滚已合入的 main，评论告警；workflow_dispatch mode=cdn-only 可只重跑 purge + 校验。
+#   checkout 不留凭据。GH_TOKEN 只注入 publish / merge / comment。失败告警的 if 必须带 always()，
+#   否则前一步失败后 GitHub 会把条件当成 success() && ... 从而跳过评论。
 on:
   schedule:
     - cron: '0 19 * * 1'   # 每周一 19:00 UTC = 北京周二 03:00
@@ -36,13 +38,13 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'cdn-only'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.11'
 
@@ -51,37 +53,37 @@ jobs:
         run: python3 scripts/dataset_cdn.py --repo "${{ github.repository }}" --ref main --root . --fetch --report dataset-gate-report/cdn.json
 
       - name: Alert CDN failure without rollback
-        if: steps.cdn.outcome == 'failure'
+        if: always() && steps.cdn.outcome == 'failure'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/dataset_followup.py comment --kind cdn --root . --report dataset-gate-report/cdn.json --run-url "$RUN_URL" --pr-url "" --artifact-url "$RUN_URL"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: always()
         with:
           name: dataset-gate-report
           path: dataset-gate-report/
 
       - name: Mark CDN retry failed
-        if: steps.cdn.outcome == 'failure'
+        if: always() && steps.cdn.outcome == 'failure'
         run: echo "CDN purge/校验失败，已合入的 main 不回滚" && exit 1
 
   update:
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'cdn-only'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.11'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with:
           node-version: 20
 
@@ -143,10 +145,10 @@ jobs:
         if: steps.diff.outputs.changed == 'true' && steps.gate.outcome == 'success' && steps.external.outcome == 'success' && steps.gitleaks.outcome == 'success' && steps.pr.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/dataset_followup.py merge --root . --pr "${{ steps.pr.outputs.number }}"
+        run: python3 scripts/dataset_followup.py merge --root . --pr "${{ steps.pr.outputs.number }}" --head "${{ steps.pr.outputs.commit }}"
 
       - name: Alert gate or merge failure
-        if: steps.diff.outputs.changed == 'true' && steps.merge.outcome != 'success'
+        if: always() && steps.diff.outputs.changed == 'true' && steps.merge.outcome != 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -159,19 +161,19 @@ jobs:
         run: python3 scripts/dataset_cdn.py --repo "${{ github.repository }}" --ref main --root . --fetch --expect-commit "${{ steps.pr.outputs.commit }}" --report dataset-gate-report/cdn.json
 
       - name: Alert CDN failure without rollback
-        if: steps.cdn.outcome == 'failure'
+        if: always() && steps.cdn.outcome == 'failure'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           PR_URL: ${{ steps.pr.outputs.url }}
         run: python3 scripts/dataset_followup.py comment --kind cdn --root . --report dataset-gate-report/cdn.json --run-url "$RUN_URL" --pr-url "$PR_URL" --artifact-url "$RUN_URL"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: always() && steps.diff.outputs.changed == 'true'
         with:
           name: dataset-gate-report
           path: dataset-gate-report/
 
       - name: Mark workflow failed
-        if: (steps.diff.outputs.changed == 'true' && steps.merge.outcome != 'success') || steps.cdn.outcome == 'failure'
+        if: always() && ((steps.diff.outputs.changed == 'true' && steps.merge.outcome != 'success') || steps.cdn.outcome == 'failure')
         run: echo "门禁、合并或 CDN 失败。未直接推送 main；CDN 失败不回滚已合入数据。" && exit 1

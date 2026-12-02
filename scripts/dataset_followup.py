@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -224,12 +225,42 @@ def push_argv(branch: str, remote_exists: bool) -> list[str]:
     return ["git", "push", "-u", "origin", f"HEAD:{branch}"]
 
 
-def merge_argv(number: str) -> list[str]:
-    return ["gh", "pr", "merge", str(number), "--merge", "--delete-branch"]
+def merge_argv(number: str, head_sha: str) -> list[str]:
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
+        raise ValueError("merge 需要刚发布的 40 位 head commit SHA")
+    return [
+        "gh", "pr", "merge", str(number), "--merge", "--delete-branch",
+        "--match-head-commit", head_sha,
+    ]
 
 
-def _run(cmd: list[str], root: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=root, check=check, text=True, capture_output=True)
+def _git_token() -> str:
+    return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+
+
+def _git_authenticated(root: str, args: list[str], check: bool = True) -> subprocess.CompletedProcess:
+    """只在这一次 git 网络命令上带 token，不写入 .git/config。"""
+    token = _git_token()
+    cmd = ["git"]
+    if token:
+        cmd.extend(["-c", f"http.extraheader=AUTHORIZATION: bearer {token}"])
+    cmd.extend(args)
+    proc = subprocess.run(cmd, cwd=root, text=True, capture_output=True)
+    if check and proc.returncode != 0:
+        detail = proc.stderr or proc.stdout or ""
+        if token:
+            detail = detail.replace(token, "***")
+        raise SystemExit(f"git {' '.join(args[:2])} 失败 (exit {proc.returncode}): {detail[:500]}")
+    return proc
+
+
+def _stage_allowed(root: str) -> bool:
+    """只暂存白名单内的识别库路径。返回是否有暂存改动。"""
+    subprocess.check_call(["git", "add", "-A", "--", *sorted(ALLOWED_PATHS)], cwd=root)
+    staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=root)
+    if staged.returncode not in (0, 1):
+        raise SystemExit(f"git diff --cached 失败: {staged.returncode}")
+    return staged.returncode == 1
 
 
 def _git_config(root: str) -> None:
@@ -269,37 +300,40 @@ def _write_output(**pairs: str) -> None:
 
 def publish(*, root: str, version: str, gate_ok: bool, report_dir: str,
             branch: str = AUDIT_BRANCH) -> dict:
-    """把候选提交推到审计分支并开/更新 PR。gate_ok 时只暂存白名单路径。"""
+    """推送审计分支并开/更新 PR。无论门禁是否通过，都只提交白名单路径。
+
+    白名单外的拦截明细留在门禁报告和跟踪 Issue 评论里，不进公开 PR。
+    """
     if branch == "main":
         raise SystemExit("拒绝在 main 上提交")
     root = os.path.abspath(root)
     _git_config(root)
     subprocess.check_call(["git", "checkout", "-B", branch], cwd=root)
+    staged = _stage_allowed(root)
     if gate_ok:
-        subprocess.check_call(["git", "add", "-A", "--", *sorted(ALLOWED_PATHS)], cwd=root)
         extra = unexpected_dirty(root)
         if extra:
             raise SystemExit("门禁已通过但工作区仍有白名单外改动，拒绝提交: " + ", ".join(extra))
-    else:
-        subprocess.check_call(["git", "add", "-A"], cwd=root)
-        subprocess.call(
-            ["git", "rm", "-r", "--cached", "--ignore-unmatch", "-q", "dataset-gate-report"],
-            cwd=root,
-        )
-    msg = commit_message(version)
-    subprocess.check_call(["git", "commit", "-m", msg], cwd=root)
+    if not staged:
+        print("没有可公开的白名单改动，不创建提交、不推送非白名单文件")
+        return {
+            "number": "", "url": "", "branch": branch, "commit": "",
+            "push_main": False, "rollback": False, "skipped_publish": True,
+        }
+    subprocess.check_call(["git", "commit", "-m", commit_message(version)], cwd=root)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    remote = _run(["git", "ls-remote", "--heads", "origin", branch], root, check=False)
+    remote = _git_authenticated(root, ["ls-remote", "--heads", "origin", branch], check=False)
     exists = bool((remote.stdout or "").strip()) and remote.returncode == 0
     if exists:
-        _run(["git", "fetch", "origin", branch], root)
-    subprocess.check_call(push_argv(branch, exists), cwd=root)
+        _git_authenticated(root, ["fetch", "origin", branch])
+    push = push_argv(branch, exists)
+    _git_authenticated(root, push[1:])
     body = render_pr_body(version, gate_ok=gate_ok, failures=failure_lines(report_dir))
     number, url = upsert_pr(root, branch, pr_title(version), body)
     _write_output(number=number, url=url, commit=commit)
     return {
         "number": number, "url": url, "branch": branch, "commit": commit,
-        "push_main": False, "rollback": False,
+        "push_main": False, "rollback": False, "skipped_publish": False,
     }
 
 
@@ -325,8 +359,8 @@ def upsert_pr(root: str, branch: str, title: str, body: str) -> tuple[str, str]:
     return number, url
 
 
-def merge_pr(root: str, number: str) -> None:
-    subprocess.check_call(merge_argv(number), cwd=root)
+def merge_pr(root: str, number: str, head_sha: str) -> None:
+    subprocess.check_call(merge_argv(number, head_sha), cwd=root)
 
 
 def _gh_json(root: str, args: list[str]):
@@ -405,7 +439,8 @@ def main(argv: list[str] | None = None) -> int:
     merge = sub.add_parser("merge")
     merge.add_argument("--root", default=ROOT_DEFAULT)
     merge.add_argument("--pr", required=True)
-    merge.set_defaults(func=lambda args: merge_pr(args.root, args.pr))
+    merge.add_argument("--head", required=True, help="刚发布的 head commit SHA，传给 --match-head-commit")
+    merge.set_defaults(func=lambda args: merge_pr(args.root, args.pr, args.head))
 
     comment = sub.add_parser("comment")
     comment.add_argument("--root", default=ROOT_DEFAULT)

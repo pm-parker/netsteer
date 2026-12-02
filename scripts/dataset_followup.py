@@ -7,6 +7,7 @@ CDN 刷新失败同样不回滚。跟踪 Issue 标题固定为「识别库周更
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -238,18 +239,39 @@ def _git_token() -> str:
     return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 
 
-def _git_authenticated(root: str, args: list[str], check: bool = True) -> subprocess.CompletedProcess:
-    """只在这一次 git 网络命令上带 token，不写入 .git/config。"""
-    token = _git_token()
+def git_basic_header(token: str) -> str:
+    """GitHub smart HTTP 只接受 Basic，且用户名固定为 x-access-token。
+
+    与 actions/checkout 相同，但只通过本次命令的 -c 传递，不写入 .git/config。
+    键限定在 https://github.com/，避免把凭据套到其他主机。
+    """
+    raw = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+    return f"http.https://github.com/.extraheader=AUTHORIZATION: basic {raw}"
+
+
+def redact_git_auth(detail: str, token: str) -> str:
+    if not detail or not token:
+        return detail
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+    return detail.replace(token, "***").replace(basic, "***")
+
+
+def authenticated_git_argv(args: list[str], token: str) -> list[str]:
     cmd = ["git"]
     if token:
-        cmd.extend(["-c", f"http.extraheader=AUTHORIZATION: bearer {token}"])
+        cmd.extend(["-c", git_basic_header(token)])
     cmd.extend(args)
-    proc = subprocess.run(cmd, cwd=root, text=True, capture_output=True)
+    return cmd
+
+
+def _git_authenticated(root: str, args: list[str], check: bool = True) -> subprocess.CompletedProcess:
+    """只在这一次 git 网络命令上带 Basic 凭据，不写入 .git/config。"""
+    token = _git_token()
+    proc = subprocess.run(
+        authenticated_git_argv(args, token), cwd=root, text=True, capture_output=True,
+    )
     if check and proc.returncode != 0:
-        detail = proc.stderr or proc.stdout or ""
-        if token:
-            detail = detail.replace(token, "***")
+        detail = redact_git_auth(proc.stderr or proc.stdout or "", token)
         raise SystemExit(f"git {' '.join(args[:2])} 失败 (exit {proc.returncode}): {detail[:500]}")
     return proc
 

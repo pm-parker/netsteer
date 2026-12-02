@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -733,6 +734,63 @@ class GateTests(unittest.TestCase):
             config = fh.read()
         self.assertNotIn(token, config)
         self.assertNotIn("extraheader", config)
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+        self.assertNotIn(basic, config)
+
+    def test_outside_only_dirt_skips_publish(self):
+        repo = tempfile.mkdtemp(prefix="nsgate-outside-")
+        bare = tempfile.mkdtemp(prefix="nsgate-outside-bare-")
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
+        _init_content_repo(repo)
+        subprocess.check_call(["git", "init", "--bare", bare])
+        subprocess.check_call(["git", "remote", "add", "origin", bare], cwd=repo)
+        subprocess.check_call(["git", "push", "origin", "HEAD:main"], cwd=repo)
+        main_before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        with open(os.path.join(repo, "README"), "a", encoding="utf-8") as fh:
+            fh.write("only outside\n")
+        with open(os.path.join(repo, ".env"), "w", encoding="utf-8") as fh:
+            fh.write("TOKEN=do-not-publish\n")
+        result = dataset_followup.publish(
+            root=repo, version="2026.12.01-abcdef", gate_ok=False, report_dir=repo,
+        )
+        self.assertTrue(result["skipped_publish"])
+        self.assertEqual(result["commit"], "")
+        self.assertFalse(result["push_main"])
+        self.assertFalse(result["rollback"])
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        origin_main = subprocess.check_output(
+            ["git", "--git-dir", bare, "rev-parse", "refs/heads/main"], text=True
+        ).strip()
+        self.assertEqual(head, main_before)
+        self.assertEqual(origin_main, main_before)
+        audit = subprocess.run(
+            ["git", "--git-dir", bare, "rev-parse", "refs/heads/dataset/auto-update"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(audit.returncode, 0)
+        showed = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=repo, text=True)
+        self.assertNotIn(".env", showed.splitlines())
+
+    def test_git_auth_basic_header_matches_checkout(self):
+        token = "ghs_exampletoken"
+        header = dataset_followup.git_basic_header(token)
+        self.assertTrue(header.startswith("http.https://github.com/.extraheader=AUTHORIZATION: basic "))
+        self.assertNotIn("bearer", header.lower())
+        encoded = header.split("basic ", 1)[1]
+        self.assertEqual(base64.b64decode(encoded).decode(), f"x-access-token:{token}")
+        argv = dataset_followup.authenticated_git_argv(["ls-remote", "--heads", "origin", "dataset/auto-update"], token)
+        self.assertEqual(argv[:3], ["git", "-c", header])
+        leaked = f"remote: Invalid username or token. {token} Authorization: Basic {encoded}"
+        redacted = dataset_followup.redact_git_auth(leaked, token)
+        self.assertNotIn(token, redacted)
+        self.assertNotIn(encoded, redacted)
+        workflow = open(os.path.join(ROOT, ".github/workflows/dataset-update.yml"), encoding="utf-8").read()
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+        self.assertNotIn("persist-credentials: true", workflow)
+        followup = open(os.path.join(ROOT, "scripts/dataset_followup.py"), encoding="utf-8").read()
+        self.assertNotIn("AUTHORIZATION: bearer", followup)
+        self.assertNotIn("http.extraheader=", followup)
 
 
 def _step_block(job: str, name: str) -> str:

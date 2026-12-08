@@ -1,5 +1,5 @@
 # NetSteer BT tracker 域名数据集 (download scene evidence)
-# 来源: ngosang/trackerslist (Unlicense) 采集 2026-11-23; tracker URL 已归一化主域
+# 来源: ngosang/trackerslist (Unlicense) 采集 2026-12-08; tracker URL 已归一化主域
 # 格式: download	<域名后缀>; 命中=确定 P2P 下载信号 (强于端口判定)
 
 download	004430.xyz
@@ -10,7 +10,7 @@ download	7471.top
 download	abcvg.info
 download	aburaya.live
 download	bittor.pw
-download	bluefrog.pw
+download	btube3.com
 download	co.nz
 download	corbina.net
 download	corpscorp.online
@@ -30,10 +30,11 @@ download	evergarden.uk
 download	explodie.org
 download	farted.net
 download	filemail.com
+download	fnix.net
 download	foreverpirates.co
 download	ftorrent.com
-download	gaijinent.com
 download	gbitt.info
+download	gcrenwp.top
 download	gmi.gd
 download	highstar.shop
 download	hloli.org
@@ -42,6 +43,7 @@ download	ip-51-222-82.net
 download	itrus.su
 download	ixuexi.click
 download	k.vu
+download	kro.kr
 download	lain.moscow
 download	martin-gebhardt.eu
 download	mywaifu.best
@@ -55,20 +57,22 @@ download	opentrackr.org
 download	overflow.biz
 download	peerfect.org
 download	playground.ru
+download	pmman.tech
 download	qu.ax
 download	renfei.net
 download	seedpeer.net
 download	segso.net
 download	sktorrent.eu
 download	skynetcloud.site
+download	startwork.cv
 download	stealth.si
 download	t-rb.org
 download	theoks.net
+download	therarbg.to
 download	torrentonline.cc
 download	torrents.observer
 download	track3r.site
 download	tracker.cl
 download	tryhackx.org
-download	waaa.moe
 download	wildkat.net
 download	zhuqiy.com
